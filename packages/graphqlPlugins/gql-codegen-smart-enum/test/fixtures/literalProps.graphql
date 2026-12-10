@@ -1,0 +1,39 @@
+scalar EnumMetaValue
+
+input EnumMetaProp {
+  name: String!
+  value: EnumMetaValue!
+}
+
+directive @enumMeta(
+  display: String
+  shortDisplay: String
+  description: String
+  sortOrder: Int
+  props: [EnumMetaProp!]
+) on ENUM_VALUE
+
+enum FeatureFlag {
+  ON
+    @enumMeta(
+      props: [
+        { name: "enabled", value: true }
+        { name: "weight", value: 2 }
+        { name: "ratio", value: 0.5 }
+        { name: "label", value: "On" }
+      ]
+    )
+  OFF
+    @enumMeta(
+      props: [
+        { name: "enabled", value: false }
+        { name: "weight", value: -1 }
+        { name: "ratio", value: 1.5e2 }
+        { name: "label", value: "Off" }
+      ]
+    )
+}
+
+type Query {
+  flag: FeatureFlag
+}

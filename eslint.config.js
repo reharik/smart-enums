@@ -18,6 +18,8 @@ export default [
       'coverage/**',
       '.history',
       'packages/graphqlPlugins/gql-codegen-smart-enum/examples/generated/**',
+      // Verbatim plugin output; plugin.test.ts asserts it matches byte-for-byte.
+      'packages/graphqlPlugins/gql-codegen-smart-enum/test/fixtures/literalPropsEnums.ts',
       'packages/graphqlPlugins/gql-codegen-smart-enum-type-policies/examples/generated/**',
       'eslint.config.js',
       'jest.config.js',

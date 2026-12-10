@@ -6,6 +6,7 @@ import {
   type GraphQLEnumValue,
   type GraphQLSchema,
   type ObjectValueNode,
+  type ValueNode,
 } from 'graphql';
 import { camelCase } from 'case-anything';
 
@@ -164,15 +165,14 @@ const validateConfig = (config: SmartEnumPluginConfig): void => {
     );
   }
 
-  if (config.emit === 'enumRegistry') {
-    if (
-      typeof config.enumsImportPath !== 'string' ||
-      config.enumsImportPath.trim().length === 0
-    ) {
-      throw new TypeError(
-        `[graphql-codegen-smart-enum] config.enumsImportPath is required (non-empty) when emit is 'enumRegistry' — it is the import path of the 'enums' output relative to the registry file.`,
-      );
-    }
+  if (
+    config.emit === 'enumRegistry' &&
+    (typeof config.enumsImportPath !== 'string' ||
+      config.enumsImportPath.trim().length === 0)
+  ) {
+    throw new TypeError(
+      `[graphql-codegen-smart-enum] config.enumsImportPath is required (non-empty) when emit is 'enumRegistry' — it is the import path of the 'enums' output relative to the registry file.`,
+    );
   }
 };
 
@@ -194,12 +194,25 @@ const RESERVED_CUSTOM_PROP_NAMES = new Set([
   '__smart_enum_type',
 ]);
 
+/**
+ * Literal value allowed for an `@enumMeta` prop. Strings are emitted quoted;
+ * booleans and numbers are emitted bare so the `as const` input keeps their
+ * literal types (`true`, `2`), not `'true'`.
+ */
+type EnumMetaPropValue = string | boolean | number;
+
+/** One `{ name, value }` entry of `@enumMeta(props: [...])`. */
+type EnumMetaProp = {
+  readonly name: string;
+  readonly value: EnumMetaPropValue;
+};
+
 type ParsedEnumValueMeta = {
   display?: string;
   shortDisplay?: string;
   description?: string;
   sortOrder?: number;
-  props?: readonly { name: string; value: string }[];
+  props?: readonly EnumMetaProp[];
 };
 
 const deriveDisplayFromEnumKey = (enumKey: string): string => {
@@ -250,20 +263,58 @@ const parseIntDirectiveArg = (
   return Number.isNaN(parsed) ? undefined : parsed;
 };
 
-const parseObjectFieldString = (
+const getObjectField = (
   objectNode: ObjectValueNode,
   fieldName: string,
-): string | undefined => {
-  const field = objectNode.fields.find(f => f.name.value === fieldName)?.value;
-  return field !== undefined && field.kind === Kind.STRING
-    ? field.value
-    : undefined;
+): ValueNode | undefined =>
+  objectNode.fields.find(f => f.name.value === fieldName)?.value;
+
+/**
+ * Converts a prop's `value` literal. Throws for anything that is not a
+ * string, boolean, int or float literal. GraphQL's SDL validation does not
+ * type-check directive argument values, so the plugin must.
+ */
+const parsePropValueLiteral = (
+  node: ValueNode,
+  location: string,
+  propName: string,
+): EnumMetaPropValue => {
+  switch (node.kind) {
+    case Kind.STRING:
+    case Kind.BOOLEAN: {
+      return node.value;
+    }
+    case Kind.INT: {
+      const parsed = Number(node.value);
+      if (!Number.isSafeInteger(parsed)) {
+        throw new RangeError(
+          `${PLUGIN_PREFIX} enumMeta props value for "${propName}" on ${location} is an Int outside the safe integer range: ${node.value}.`,
+        );
+      }
+      return parsed;
+    }
+    case Kind.FLOAT: {
+      const parsed = Number(node.value);
+      if (!Number.isFinite(parsed)) {
+        throw new RangeError(
+          `${PLUGIN_PREFIX} enumMeta props value for "${propName}" on ${location} is a Float that is not finite: ${node.value}.`,
+        );
+      }
+      return parsed;
+    }
+    default: {
+      throw new Error(
+        `${PLUGIN_PREFIX} enumMeta props value for "${propName}" on ${location} must be a string, boolean, int or float literal; got ${node.kind}.`,
+      );
+    }
+  }
 };
 
 const parsePropsListFromDirective = (
   directive: DirectiveNode,
   argName: string,
-): readonly { name: string; value: string }[] | undefined => {
+  location: string,
+): readonly EnumMetaProp[] | undefined => {
   const argValue = directive.arguments?.find(
     argument => argument.name.value === argName,
   )?.value;
@@ -272,16 +323,33 @@ const parsePropsListFromDirective = (
     return undefined;
   }
 
-  const pairs: { name: string; value: string }[] = [];
-  for (const element of argValue.values) {
+  const pairs: EnumMetaProp[] = [];
+  for (const [index, element] of argValue.values.entries()) {
+    const entryLabel = `enumMeta props entry #${index + 1} on ${location}`;
     if (element.kind !== Kind.OBJECT) {
-      continue;
+      throw new Error(
+        `${PLUGIN_PREFIX} ${entryLabel} must be an object like { name: "...", value: ... }; got ${element.kind}.`,
+      );
     }
-    const name = parseObjectFieldString(element, 'name');
-    const value = parseObjectFieldString(element, 'value');
-    if (name !== undefined && value !== undefined) {
-      pairs.push({ name, value });
+    const nameNode = getObjectField(element, 'name');
+    if (nameNode?.kind !== Kind.STRING) {
+      throw new Error(
+        `${PLUGIN_PREFIX} ${entryLabel} must have a string "name" field${
+          nameNode === undefined ? '' : `; got ${nameNode.kind}`
+        }.`,
+      );
     }
+    const name = nameNode.value;
+    const valueNode = getObjectField(element, 'value');
+    if (valueNode === undefined) {
+      throw new Error(
+        `${PLUGIN_PREFIX} enumMeta props value for "${name}" on ${location} is missing.`,
+      );
+    }
+    pairs.push({
+      name,
+      value: parsePropValueLiteral(valueNode, location, name),
+    });
   }
 
   return pairs.length > 0 ? pairs : undefined;
@@ -291,7 +359,7 @@ const parsePropsListFromDirective = (
 const isPropsOnlyMeta = (
   parsedMeta?: ParsedEnumValueMeta,
 ): parsedMeta is ParsedEnumValueMeta & {
-  props: readonly { name: string; value: string }[];
+  props: readonly EnumMetaProp[];
 } => {
   if (
     parsedMeta === undefined ||
@@ -321,7 +389,7 @@ const formatEmittedCustomPropKey = (name: string): string => {
 };
 
 const validateCustomProps = (
-  props: readonly { name: string; value: string }[],
+  props: readonly EnumMetaProp[],
   enumTypeName: string,
   enumValueName: string,
 ): void => {
@@ -342,6 +410,7 @@ const validateCustomProps = (
 };
 
 const parseEnumMetaDirective = (
+  enumTypeName: string,
   enumValue: GraphQLEnumValue,
 ): ParsedEnumValueMeta | undefined => {
   const enumMetaDirective = getEnumValueDirective(
@@ -352,7 +421,11 @@ const parseEnumMetaDirective = (
     return undefined;
   }
 
-  const props = parsePropsListFromDirective(enumMetaDirective, 'props');
+  const props = parsePropsListFromDirective(
+    enumMetaDirective,
+    'props',
+    `${enumTypeName}.${enumValue.name}`,
+  );
 
   const parsedMeta: ParsedEnumValueMeta = {
     display: parseStringDirectiveArg(enumMetaDirective, 'display'),
@@ -725,7 +798,7 @@ const buildInput = (
     enumValue => typeof enumValue.deprecationReason === 'string',
   );
   const hasEnumMeta = enumValues.some(
-    enumValue => parseEnumMetaDirective(enumValue) !== undefined,
+    enumValue => parseEnumMetaDirective(enumType.name, enumValue) !== undefined,
   );
   const shouldUseObjectInput =
     hasDeprecatedValues ||
@@ -735,7 +808,7 @@ const buildInput = (
   const inputDefinition = shouldUseObjectInput
     ? `const ${inputName} = { ${enumValues
         .map(enumValue => {
-          const parsedMeta = parseEnumMetaDirective(enumValue);
+          const parsedMeta = parseEnumMetaDirective(enumType.name, enumValue);
           const resolvedDisplay = resolveEnumValueDisplay(
             enumValue,
             parsedMeta,
@@ -777,7 +850,7 @@ const buildInput = (
             );
             for (const prop of parsedMeta.props) {
               objectFields.push(
-                `${formatEmittedCustomPropKey(prop.name)}: '${escapeString(prop.value)}'`,
+                `${formatEmittedCustomPropKey(prop.name)}: ${quoteLiteral(prop.value)}`,
               );
             }
           }

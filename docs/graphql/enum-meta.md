@@ -7,9 +7,11 @@ GraphQL descriptions can populate the `display` field, but they're a single stri
 Define the directive and its input type in your schema:
 
 ```graphql
+scalar EnumMetaValue
+
 input EnumMetaProp {
   name: String!
-  value: String!
+  value: EnumMetaValue!
 }
 
 directive @enumMeta(
@@ -50,7 +52,7 @@ Each field resolves with these fallbacks:
 
 ## Custom key-value props
 
-Attach arbitrary string properties to members:
+Attach arbitrary properties to members:
 
 ```graphql
 enum AlbumSortBy {
@@ -67,6 +69,38 @@ const albumSortByInput = {
   title: { column: 'title' },
 } as const;
 ```
+
+A prop `value` can be a string, boolean, int or float literal. Strings are emitted quoted. Booleans and numbers are emitted bare, so each member gets the literal type (`true`, `2`), not `'true'`:
+
+```graphql
+enum FeatureFlag {
+  ON @enumMeta(props: [{ name: "enabled", value: true }, { name: "weight", value: 2 }])
+  OFF @enumMeta(props: [{ name: "enabled", value: false }, { name: "weight", value: 0.5 }])
+}
+```
+
+```typescript
+const featureFlagInput = {
+  on: { enabled: true, weight: 2 },
+  off: { enabled: false, weight: 0.5 },
+} as const;
+
+FeatureFlag.on.enabled; // type: true
+```
+
+Any other value (`null`, a list, an object or an enum value) fails codegen with an error naming the enum, the member and the prop. So do an entry with no `name` or `value` and an Int outside JavaScript's safe-integer range.
+
+### Why `value` is a custom scalar
+
+GraphQL does not type-check directive arguments in SDL. `buildSchema` and graphql-codegen accept `value: true` even when `value` is declared `String!`. The plugin would generate the right output either way, but `String!` would describe the schema wrongly to anyone reading it and to tools that do check. `scalar EnumMetaValue` says what is accepted and adds nothing else to your API: the scalar only appears in the directive's input type. If you emit TypeScript types with the `typescript` plugin, map it so it isn't `any`:
+
+```yaml
+config:
+  scalars:
+    EnumMetaValue: string | number | boolean
+```
+
+Schemas that still declare `value: String!` and use only string values keep working, and their output is unchanged.
 
 When `@enumMeta` supplies **only** `props` (no `display`, `shortDisplay`, `description`, or `sortOrder`), the plugin does not emit a derived `display` field — even when `emitDescriptionsAsDisplay` is `true`.
 

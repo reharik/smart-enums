@@ -28,11 +28,17 @@ const normalizeOutput = async (
   return typeof resolved === 'string' ? resolved : resolved.content;
 };
 
-/** SDL fragment: `EnumMetaProp` input + `@enumMeta` with `props` list (optional in schema). */
+/**
+ * SDL fragment: `EnumMetaProp` input + `@enumMeta` with `props` list (optional
+ * in schema). `value` uses a custom scalar so string, boolean, int and float
+ * literals are all honestly typed.
+ */
 const enumMetaDirectiveSchema = (enumBody: string): string => `
+scalar EnumMetaValue
+
 input EnumMetaProp {
   name: String!
-  value: String!
+  value: EnumMetaValue!
 }
 
 directive @enumMeta(
@@ -45,6 +51,16 @@ directive @enumMeta(
 
 ${enumBody}
 `;
+
+/** Generates an enum `Flag` with one value `A` carrying the given props list. */
+const generateProps = (propsList: string): Promise<string> =>
+  generateFromSchemaText(
+    enumMetaDirectiveSchema(`
+      enum Flag {
+        A @enumMeta(props: ${propsList})
+      }
+    `),
+  );
 
 describe('SmartEnum plugin', () => {
   describe('When generating from schema enums', () => {
@@ -298,6 +314,264 @@ describe('SmartEnum plugin', () => {
 
       // assert
       expect(run).toThrowError(/enumMeta props name "display" is reserved/);
+    });
+  });
+
+  describe('When enumMeta props carry non-string literal values', () => {
+    it('should emit string values quoted and escaped', async () => {
+      // act
+      const normalized = await generateProps(
+        String.raw`[{ name: "label", value: "it's \\ ok" }]`,
+      );
+
+      // assert
+      expect(normalized).toContain(
+        String.raw`const flagInput = { 'a': { label: 'it\'s \\ ok' } } as const;`,
+      );
+    });
+
+    it('should emit boolean true and false bare', async () => {
+      // act
+      const normalized = await generateProps(
+        '[{ name: "on", value: true }, { name: "off", value: false }]',
+      );
+
+      // assert
+      expect(normalized).toContain(
+        "const flagInput = { 'a': { on: true, off: false } } as const;",
+      );
+    });
+
+    it('should emit int values bare', async () => {
+      // act
+      const normalized = await generateProps(
+        '[{ name: "weight", value: 2 }, { name: "neg", value: -7 }, { name: "zero", value: 0 }]',
+      );
+
+      // assert
+      expect(normalized).toContain(
+        "const flagInput = { 'a': { weight: 2, neg: -7, zero: 0 } } as const;",
+      );
+    });
+
+    it('should emit float values bare', async () => {
+      // act
+      const normalized = await generateProps(
+        '[{ name: "ratio", value: 0.5 }, { name: "big", value: 1.5e2 }, { name: "neg", value: -0.25 }]',
+      );
+
+      // assert
+      expect(normalized).toContain(
+        "const flagInput = { 'a': { ratio: 0.5, big: 150, neg: -0.25 } } as const;",
+      );
+    });
+
+    it('should emit a mix of kinds on one enum value in declaration order', async () => {
+      // act
+      const normalized = await generateFromSchemaText(
+        enumMetaDirectiveSchema(`
+          enum Flag {
+            A @enumMeta(
+              display: "Alpha"
+              props: [
+                { name: "column", value: "a_col" }
+                { name: "enabled", value: true }
+                { name: "weight", value: 3 }
+                { name: "ratio", value: 0.75 }
+                { name: "quoted", value: "true" }
+              ]
+            )
+          }
+        `),
+      );
+
+      // assert: the string "true" stays a string; the boolean stays bare
+      expect(normalized).toContain(
+        "const flagInput = { 'a': { display: 'Alpha', column: 'a_col', enabled: true, weight: 3, ratio: 0.75, quoted: 'true' } } as const;",
+      );
+    });
+
+    it('should match the checked-in literal-props fixture used by the type-level test', async () => {
+      // arrange
+      const fixtureDir = path.resolve(process.cwd(), 'test/fixtures');
+      const sdl = readFileSync(
+        path.join(fixtureDir, 'literalProps.graphql'),
+        'utf8',
+      );
+      const fixture = readFileSync(
+        path.join(fixtureDir, 'literalPropsEnums.ts'),
+        'utf8',
+      );
+
+      // act
+      const normalized = await generateFromSchemaText(sdl);
+
+      // assert: literalProps.typecheck.ts checks this exact output
+      expect(normalized).toBe(fixture);
+    });
+
+    it.each([
+      ['null', 'null', 'NullValue'],
+      ['list', '["x"]', 'ListValue'],
+      ['object', '{ nested: "x" }', 'ObjectValue'],
+      ['enum', 'SOME_ENUM', 'EnumValue'],
+    ])(
+      'should throw for an unsupported %s value, naming enum, value and prop',
+      (_label, literal, kind) => {
+        // arrange
+        const badSchema = enumMetaDirectiveSchema(`
+          enum Flag {
+            A @enumMeta(props: [{ name: "bad", value: ${literal} }])
+          }
+        `);
+
+        // act
+        const run = () => plugin(buildSchema(badSchema), [], {});
+
+        // assert
+        expect(run).toThrowError(
+          `[graphql-codegen-smart-enum] enumMeta props value for "bad" on Flag.A must be a string, boolean, int or float literal; got ${kind}.`,
+        );
+      },
+    );
+
+    it('should throw for an Int outside the safe integer range', () => {
+      // arrange
+      const badSchema = enumMetaDirectiveSchema(`
+        enum Flag {
+          A @enumMeta(props: [{ name: "huge", value: 9007199254740993 }])
+        }
+      `);
+
+      // act
+      const run = () => plugin(buildSchema(badSchema), [], {});
+
+      // assert
+      expect(run).toThrowError(
+        /props value for "huge" on Flag\.A is an Int outside the safe integer range/,
+      );
+    });
+
+    it('should throw when a props entry has no value', () => {
+      // arrange
+      const badSchema = enumMetaDirectiveSchema(`
+        enum Flag {
+          A @enumMeta(props: [{ name: "orphan" }])
+        }
+      `);
+
+      // act
+      const run = () => plugin(buildSchema(badSchema), [], {});
+
+      // assert
+      expect(run).toThrowError(
+        '[graphql-codegen-smart-enum] enumMeta props value for "orphan" on Flag.A is missing.',
+      );
+    });
+
+    it('should throw when a props entry has no string name', () => {
+      // arrange
+      const missingName = enumMetaDirectiveSchema(`
+        enum Flag {
+          A @enumMeta(props: [{ name: "ok", value: 1 }, { value: 1 }])
+        }
+      `);
+      const nonStringName = enumMetaDirectiveSchema(`
+        enum Flag {
+          A @enumMeta(props: [{ name: 5, value: 1 }])
+        }
+      `);
+
+      // act
+      const runMissing = () => plugin(buildSchema(missingName), [], {});
+      const runNonString = () => plugin(buildSchema(nonStringName), [], {});
+
+      // assert
+      expect(runMissing).toThrowError(
+        '[graphql-codegen-smart-enum] enumMeta props entry #2 on Flag.A must have a string "name" field.',
+      );
+      expect(runNonString).toThrowError(
+        '[graphql-codegen-smart-enum] enumMeta props entry #1 on Flag.A must have a string "name" field; got IntValue.',
+      );
+    });
+
+    it('should throw when a props entry is not an object', () => {
+      // arrange
+      const badSchema = enumMetaDirectiveSchema(`
+        enum Flag {
+          A @enumMeta(props: ["column"])
+        }
+      `);
+
+      // act
+      const run = () => plugin(buildSchema(badSchema), [], {});
+
+      // assert
+      expect(run).toThrowError(
+        /enumMeta props entry #1 on Flag\.A must be an object .*; got StringValue\./,
+      );
+    });
+  });
+
+  describe('When enumMeta props are string-only (regression)', () => {
+    it('should generate output identical to the pre-literal-values plugin', async () => {
+      // arrange: the String! form consumers already have must keep working
+      const stringOnlySchema = `
+        input EnumMetaProp {
+          name: String!
+          value: String!
+        }
+
+        directive @enumMeta(
+          display: String
+          shortDisplay: String
+          description: String
+          sortOrder: Int
+          props: [EnumMetaProp!]
+        ) on ENUM_VALUE
+
+        enum RowKind {
+          PERSON @enumMeta(
+            display: "Person"
+            props: [
+              { name: "column", value: "person_id" }
+              { name: "locale", value: "en-US" }
+            ]
+          )
+          """desc"""
+          WEIRD @enumMeta(
+            props: [
+              { name: "weird-key", value: "it's" }
+              { name: "n", value: "1" }
+              { name: "t", value: "true" }
+            ]
+          )
+        }
+      `;
+
+      // act
+      const normalized = await generateFromSchemaText(stringOnlySchema);
+
+      // assert
+      expect(normalized).toMatchInlineSnapshot(`
+        "/**
+         * -----------------------------------------------------------------------------
+         * THIS FILE IS AUTO-GENERATED. DO NOT EDIT MANUALLY.
+         * Any manual changes will be overwritten by GraphQL Code Generator.
+         * -----------------------------------------------------------------------------
+         */
+
+        import { enumeration, type Enumeration } from '@reharik/smart-enum';
+
+        const rowKindInput = { 'person': { display: 'Person', column: 'person_id', locale: 'en-US' }, 'weird': { description: 'desc', ["weird-key"]: 'it\\'s', n: '1', t: 'true' } } as const;
+
+        export type RowKind = Enumeration<typeof RowKind>;
+
+        export const RowKind = enumeration<typeof rowKindInput>('RowKind', { input: rowKindInput });
+
+        export const enumRegistry = { RowKind } as const;
+        "
+      `);
     });
   });
 
@@ -633,7 +907,7 @@ describe('SmartEnum plugin', () => {
       );
 
       // Status is generated as usual...
-      expect(output).toContain("export const Status = enumeration");
+      expect(output).toContain('export const Status = enumeration');
       // ...EntityType gets a definer instead of a generated body (the
       // definer's @example mentions the name; only real code lines count)...
       expect(output).toContain('export const defineEntityTypeInput');
@@ -824,9 +1098,7 @@ describe('SmartEnum plugin', () => {
         }),
       );
 
-      expect(output).toContain(
-        "import { Status } from './graphqlSmartEnums';",
-      );
+      expect(output).toContain("import { Status } from './graphqlSmartEnums';");
       expect(output).toContain(
         'export const enumRegistry = { Status } as const;',
       );

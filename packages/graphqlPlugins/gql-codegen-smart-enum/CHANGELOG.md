@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1
+
+- **`@enumMeta` props accept boolean, int and float values.** `{ name: "enabled", value: true }` emits `enabled: true` and `{ name: "weight", value: 2 }` emits `weight: 2`, so the generated `as const` input has the literal types `true` and `2`. String values are emitted exactly as before. Declare `value` with a custom scalar (`scalar EnumMetaValue`) so the SDL describes what it accepts. See the [`@enumMeta` guide](https://reharik.github.io/smart-enums/graphql/enum-meta#custom-key-value-props).
+- **Malformed `props` entries now fail codegen instead of being dropped silently.** That covers a `value` that is `null`, a list, an object or an enum, an Int outside the safe-integer range, an entry with no `value`, an entry with no string `name`, and a list element that is not an object. Each error names the enum type, the value and the prop. Before, these entries were dropped with no error. A schema that relied on that will now fail to generate.
+
 ## 0.7.0
 
 - **BREAKING: `emit: 'externalDefines'` is now `emit: 'enumRegistry'`**, and the split between the two outputs moved. The reasoning: `enumRegistry` is the only generated code that imports user code (the hand-authored enums), so it must live in a file nothing else in the module graph imports — otherwise user code importing generated enums can form a load-order-dependent import cycle.
